@@ -1,7 +1,11 @@
 import { useEffect, useState, useMemo } from "react";
 import { onAuthStateChanged, signInWithEmailAndPassword } from "firebase/auth";
 import { getEventFirebase } from "../firebase/eventManager";
-import { useGuests } from "../hooks/useGuests";
+import {
+  useGuests,
+  normalizeMesaValue,
+  formatMesaTitle,
+} from "../hooks/useGuests";
 import { GuestModal } from "./GuestModal";
 import { exportGuestsToExcel } from "../utils/exportExcel";
 import {
@@ -27,6 +31,7 @@ import {
   X,
   Eye,
   EyeOff,
+  Split,
 } from "lucide-react";
 
 function getInitials(name = "") {
@@ -43,21 +48,6 @@ function getDaysRemaining(fechaStr) {
   const today = new Date();
   today.setHours(0, 0, 0, 0);
   return Math.ceil((target - today) / (1000 * 60 * 60 * 24));
-}
-
-function normalizeMesaValue(raw) {
-  const clean = String(raw || "").trim();
-  if (!clean) return "";
-  if (/^(p|principal|mesa\s*p|mesa\s*principal)$/i.test(clean)) return "P";
-  const mesaNumMatch = clean.match(/^mesa\s+(\d+)$/i);
-  if (mesaNumMatch) return mesaNumMatch[1];
-  return clean;
-}
-
-function formatMesaTitle(mesaKey) {
-  if (mesaKey === "P") return "Mesa Principal";
-  if (/^\d+$/.test(mesaKey)) return `Mesa ${mesaKey}`;
-  return mesaKey;
 }
 
 function QuickMesaField({ value, onSave }) {
@@ -107,7 +97,7 @@ function QuickMesaField({ value, onSave }) {
           onKeyDown={(e) => {
             if (e.key === "Enter") e.currentTarget.blur();
           }}
-          className={`w-16 bg-transparent text-xs font-semibold placeholder:text-slate-400 focus:outline-none ${
+          className={`w-14 bg-transparent text-xs font-semibold placeholder:text-slate-400 focus:outline-none ${
             isPrincipal ? "text-amber-200" : "text-slate-100"
           }`}
         />
@@ -150,6 +140,7 @@ export function TutorPortal({
   const [filter, setFilter] = useState("todos");
   const [modalOpen, setModalOpen] = useState(false);
   const [editingGuest, setEditingGuest] = useState(null);
+  const [autoExpandMembers, setAutoExpandMembers] = useState(false);
 
   // Modal de confirmación de borrado
   const [guestToDelete, setGuestToDelete] = useState(null);
@@ -188,7 +179,9 @@ export function TutorPortal({
     loading: guestsLoading,
     error: guestsError,
     toggleCheckIn,
+    toggleMemberCheckIn,
     updateMesa,
+    updateMemberMesa,
     saveGuest,
     deleteGuest,
   } = useGuests(activeEvent, eventUser);
@@ -218,50 +211,102 @@ export function TutorPortal({
     }
   };
 
-  const handleSaveGuestNormalized = async (guestData, guestId) => {
-    await saveGuest(
-      { ...guestData, mesa: normalizeMesaValue(guestData.mesa) },
-      guestId
-    );
+  const openGuestEditor = (guest, expandMembers = false) => {
+    setEditingGuest(guest);
+    setAutoExpandMembers(expandMembers);
+    setModalOpen(true);
   };
 
   const filteredGuests = useMemo(() => {
     const q = search.trim().toLowerCase();
     return guests.filter((g) => {
-      const mesaNorm = normalizeMesaValue(g.mesa);
+      const hasMembers = g.integrantes.length > 0;
+      const hasAnyUnassigned = hasMembers
+        ? g.integrantes.some((m) => !m.mesa)
+        : !g.mesa;
+
       if (filter === "confirmados" && g.asistencia !== "si") return false;
       if (filter === "ausentes" && g.asistencia !== "no") return false;
       if (filter === "dieta" && (!g.dieta || g.dieta.trim() === "")) return false;
-      if (filter === "sin_mesa" && (g.asistencia !== "si" || mesaNorm !== "")) {
+      if (filter === "sin_mesa" && (g.asistencia !== "si" || !hasAnyUnassigned)) {
         return false;
       }
       if (filter === "pendientes" && (g.asistencia !== "si" || g.checkIn)) return false;
 
       if (!q) return true;
-      const mesaTitle = mesaNorm ? formatMesaTitle(mesaNorm).toLowerCase() : "";
+      const groupMesaTitle = g.mesa ? formatMesaTitle(g.mesa).toLowerCase() : "";
+      const memberMatch = g.integrantes.some(
+        (m) =>
+          m.nombre.toLowerCase().includes(q) ||
+          m.mesa.toLowerCase().includes(q) ||
+          formatMesaTitle(m.mesa).toLowerCase().includes(q) ||
+          (m.menu || "").toLowerCase().includes(q)
+      );
+
       return (
+        memberMatch ||
         g.nombre.toLowerCase().includes(q) ||
-        mesaNorm.toLowerCase().includes(q) ||
-        mesaTitle.includes(q) ||
+        g.mesa.toLowerCase().includes(q) ||
+        groupMesaTitle.includes(q) ||
         g.dieta.toLowerCase().includes(q) ||
         g.comentarios.toLowerCase().includes(q)
       );
     });
   }, [guests, search, filter]);
 
-  // Separa mesas asignadas (con "P" primero) de los grupos aún sin mesa
-  const { assignedTables, unassignedGuests } = useMemo(() => {
+  // Construye las entradas de asiento para "Por Mesas" (individuales si están detallados, o grupales)
+  const { assignedTables, unassignedEntries } = useMemo(() => {
     const map = new Map();
     const unassigned = [];
     const confirmados = filteredGuests.filter((g) => g.asistencia === "si");
 
     confirmados.forEach((g) => {
-      const mesaKey = normalizeMesaValue(g.mesa);
-      if (!mesaKey) {
-        unassigned.push(g);
+      if (g.integrantes.length > 0) {
+        g.integrantes.forEach((m) => {
+          const mesaKey = normalizeMesaValue(m.mesa || g.mesa);
+          const entry = {
+            entryId: `${g.id}_${m.id}`,
+            isIndividual: true,
+            guest: g,
+            member: m,
+            displayName: m.nombre,
+            groupName: g.integrantes.length > 1 ? g.nombre : null,
+            personas: 1,
+            adultos: null,
+            ninos: null,
+            mesa: mesaKey,
+            menu: m.menu || "",
+            dieta: g.dieta,
+          };
+          if (!mesaKey) {
+            unassigned.push(entry);
+          } else {
+            if (!map.has(mesaKey)) map.set(mesaKey, []);
+            map.get(mesaKey).push(entry);
+          }
+        });
       } else {
-        if (!map.has(mesaKey)) map.set(mesaKey, []);
-        map.get(mesaKey).push(g);
+        const mesaKey = normalizeMesaValue(g.mesa);
+        const entry = {
+          entryId: g.id,
+          isIndividual: false,
+          guest: g,
+          member: null,
+          displayName: g.nombre,
+          groupName: null,
+          personas: g.totalPersonas,
+          adultos: g.adultos,
+          ninos: g.ninos,
+          mesa: mesaKey,
+          menu: "",
+          dieta: g.dieta,
+        };
+        if (!mesaKey) {
+          unassigned.push(entry);
+        } else {
+          if (!map.has(mesaKey)) map.set(mesaKey, []);
+          map.get(mesaKey).push(entry);
+        }
       }
     });
 
@@ -271,7 +316,7 @@ export function TutorPortal({
       return a.localeCompare(b, "es", { numeric: true });
     });
 
-    return { assignedTables: sortedTables, unassignedGuests: unassigned };
+    return { assignedTables: sortedTables, unassignedEntries: unassigned };
   }, [filteredGuests]);
 
   const accent = activeEvent.colorAcento || "#6366f1";
@@ -373,7 +418,7 @@ export function TutorPortal({
     { id: "pendientes", label: "Falta ingresar" },
   ];
 
-  const totalSinMesaPersonas = unassignedGuests.reduce((acc, g) => acc + g.totalPersonas, 0);
+  const totalSinMesaPersonas = unassignedEntries.reduce((acc, e) => acc + e.personas, 0);
 
   return (
     <div className="min-h-screen bg-slate-100 pb-12">
@@ -436,10 +481,7 @@ export function TutorPortal({
 
             <div className="flex flex-wrap gap-2">
               <button
-                onClick={() => {
-                  setEditingGuest(null);
-                  setModalOpen(true);
-                }}
+                onClick={() => openGuestEditor(null, false)}
                 className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-white text-slate-900 hover:bg-slate-100 border-2 border-slate-300 text-sm font-semibold shadow-sm transition cursor-pointer"
               >
                 <UserPlus className="w-4 h-4" />
@@ -502,16 +544,23 @@ export function TutorPortal({
           <div className="bg-white rounded-2xl border-2 border-slate-400/80 p-5 shadow-sm">
             <div className="flex items-center justify-between">
               <span className="text-xs font-semibold uppercase tracking-wide text-slate-500">
-                Menús Especiales
+                Menús / Catering
               </span>
               <Utensils className="w-5 h-5 text-amber-500" />
             </div>
             <p className="text-3xl font-extrabold text-slate-900 mt-2">{stats.conDieta}</p>
-            <p className="text-xs text-slate-500 mt-2">
-              {stats.sinMesa > 0
-                ? `${stats.sinMesa} grupos aún sin mesa`
-                : "Todos tienen mesa asignada"}
-            </p>
+            {stats.menuCounts.totalConMenu > 0 ? (
+              <p className="text-[11px] text-slate-600 mt-2 font-medium">
+                {stats.menuCounts.Adulto} Ad · {stats.menuCounts.Juvenil} Juv ·{" "}
+                {stats.menuCounts.Infantil} Inf
+              </p>
+            ) : (
+              <p className="text-xs text-slate-500 mt-2">
+                {stats.sinMesa > 0
+                  ? `${stats.sinMesa} grupos aún sin mesa`
+                  : "Todos tienen mesa asignada"}
+              </p>
+            )}
           </div>
 
           <div className="bg-white rounded-2xl border-2 border-slate-400/80 p-5 shadow-sm">
@@ -543,7 +592,7 @@ export function TutorPortal({
                 type="text"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="Buscar invitado, mesa (ej: P o 4), dieta o mensaje..."
+                placeholder="Buscar invitado, mesa (ej: P o 4), menú o dieta..."
                 className="w-full pl-10 pr-4 py-2.5 rounded-xl border-2 border-slate-300 bg-slate-50 focus:bg-white text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500"
               />
             </div>
@@ -599,16 +648,27 @@ export function TutorPortal({
             No se encontraron invitados con ese criterio.
           </div>
         ) : viewMode === "cards" ? (
-          /* VISTA EN TARJETAS OSCURAS (bordes sutiles sin remarcar) */
+          /* VISTA EN TARJETAS OSCURAS */
           <section className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
             {filteredGuests.map((g) => {
               const confirmed = g.asistencia === "si";
+              const hasMembers = g.integrantes.length > 0;
+              const arrivedMembers = hasMembers
+                ? g.integrantes.filter((m) => m.checkIn).length
+                : g.checkIn
+                ? g.totalPersonas
+                : 0;
+              const partialArrival =
+                hasMembers && arrivedMembers > 0 && arrivedMembers < g.integrantes.length;
+
               return (
                 <article
                   key={g.id}
                   className={`bg-slate-900 text-slate-100 rounded-2xl border p-5 shadow-md flex flex-col justify-between gap-4 transition ${
                     g.checkIn
                       ? "border-sky-400 ring-2 ring-sky-400/30"
+                      : partialArrival
+                      ? "border-sky-500/60"
                       : "border-slate-800 hover:border-slate-700"
                   }`}
                 >
@@ -642,10 +702,7 @@ export function TutorPortal({
 
                       <div className="flex items-center gap-1 shrink-0">
                         <button
-                          onClick={() => {
-                            setEditingGuest(g);
-                            setModalOpen(true);
-                          }}
+                          onClick={() => openGuestEditor(g, false)}
                           title="Editar datos"
                           className="p-1.5 rounded-lg text-slate-400 hover:text-indigo-300 hover:bg-slate-800 cursor-pointer transition"
                         >
@@ -663,21 +720,119 @@ export function TutorPortal({
 
                     <div className="border-t border-slate-800" />
 
-                    {confirmed && (
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-1.5 text-xs">
-                          <span className="px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-700 text-slate-100 font-bold">
-                            {g.totalPersonas} {g.totalPersonas === 1 ? "persona" : "personas"}
-                          </span>
-                          <span className="text-slate-400">
-                            ({g.adultos}A · {g.ninos}N)
-                          </span>
+                    {/* Si NO está detallado por integrante: mesa grupal + botón rápido para dividir */}
+                    {confirmed && !hasMembers && (
+                      <div className="space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5 text-xs">
+                            <span className="px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-700 text-slate-100 font-bold">
+                              {g.totalPersonas}{" "}
+                              {g.totalPersonas === 1 ? "persona" : "personas"}
+                            </span>
+                            <span className="text-slate-400">
+                              ({g.adultos}A · {g.ninos}N)
+                            </span>
+                          </div>
+
+                          <QuickMesaField
+                            value={g.mesa}
+                            onSave={(nuevaMesa) => updateMesa(g.id, nuevaMesa)}
+                          />
                         </div>
 
-                        <QuickMesaField
-                          value={g.mesa}
-                          onSave={(nuevaMesa) => updateMesa(g.id, nuevaMesa)}
-                        />
+                        <button
+                          type="button"
+                          onClick={() => openGuestEditor(g, true)}
+                          className="inline-flex items-center gap-1.5 text-[11px] font-medium text-indigo-300 hover:text-indigo-200 cursor-pointer"
+                        >
+                          <Split className="w-3.5 h-3.5" />
+                          {g.totalPersonas > 1
+                            ? "Separar mesas o elegir menú por integrante"
+                            : "Elegir tipo de menú (Adulto / Juvenil / Infantil)"}
+                        </button>
+                      </div>
+                    )}
+
+                    {/* Si ESTÁ detallado por integrante: lista con check-in individual, mesa y menú */}
+                    {confirmed && hasMembers && (
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between text-[11px] text-slate-400">
+                          <span>
+                            Integrantes ({arrivedMembers}/{g.integrantes.length} ingresaron)
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => openGuestEditor(g, true)}
+                            className="text-indigo-300 hover:underline font-medium cursor-pointer"
+                          >
+                            Editar mesas / menús
+                          </button>
+                        </div>
+
+                        <div className="space-y-1.5">
+                          {g.integrantes.map((m) => {
+                            const effectiveMesa = normalizeMesaValue(m.mesa || g.mesa);
+                            return (
+                              <div
+                                key={m.id}
+                                className={`flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl border text-xs transition ${
+                                  m.checkIn
+                                    ? "bg-sky-500/15 border-sky-400/40"
+                                    : "bg-slate-800/80 border-slate-700/80"
+                                }`}
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => toggleMemberCheckIn(g, m.id)}
+                                  title={
+                                    m.checkIn
+                                      ? `Ingresó (${m.checkInHora || "OK"}) - Clic para desmarcar`
+                                      : "Marcar ingreso individual"
+                                  }
+                                  className="flex items-center gap-2 min-w-0 text-left cursor-pointer group"
+                                >
+                                  <span
+                                    className={`w-5 h-5 rounded-md flex items-center justify-center shrink-0 border transition ${
+                                      m.checkIn
+                                        ? "bg-sky-500 border-sky-400 text-white"
+                                        : "bg-slate-900 border-slate-600 text-transparent group-hover:border-sky-400"
+                                    }`}
+                                  >
+                                    <Check className="w-3.5 h-3.5" />
+                                  </span>
+                                  <span
+                                    className={`truncate font-medium ${
+                                      m.checkIn ? "text-sky-200" : "text-slate-100"
+                                    }`}
+                                  >
+                                    {m.nombre}
+                                  </span>
+                                </button>
+
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                  {m.menu && (
+                                    <span className="px-1.5 py-0.5 rounded bg-indigo-500/20 border border-indigo-400/30 text-indigo-200 text-[10px] font-semibold">
+                                      {m.menu}
+                                    </span>
+                                  )}
+                                  {effectiveMesa ? (
+                                    <span
+                                      className={`px-2 py-0.5 rounded text-[10px] font-bold border ${
+                                        effectiveMesa === "P"
+                                          ? "bg-amber-400/20 border-amber-400/50 text-amber-200"
+                                          : "bg-slate-900 border-slate-700 text-slate-300"
+                                      }`}
+                                    >
+                                      {effectiveMesa === "P" ? "Principal" : `M.${effectiveMesa}`}
+                                    </span>
+                                  ) : (
+                                    <span className="text-[10px] text-amber-400/80">S/M</span>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
                       </div>
                     )}
 
@@ -701,18 +856,27 @@ export function TutorPortal({
                     )}
                   </div>
 
+                  {/* Botón maestro de Check-in del grupo */}
                   {confirmed && (
                     <button
                       onClick={() => toggleCheckIn(g)}
                       className={`w-full py-2.5 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer ${
                         g.checkIn
                           ? "bg-sky-500 text-white hover:bg-sky-400 shadow-sm"
+                          : partialArrival
+                          ? "bg-sky-900/70 text-sky-200 border border-sky-500/50 hover:bg-sky-800"
                           : "bg-slate-800 text-slate-200 border border-slate-700 hover:bg-slate-700"
                       }`}
                     >
                       <Check className="w-4 h-4" />
                       {g.checkIn
-                        ? `Ingresó a las ${g.checkInHora || "--:--"}`
+                        ? hasMembers && g.integrantes.length > 1
+                          ? `Ingresaron todos (${g.integrantes.length}/${g.integrantes.length})`
+                          : `Ingresó a las ${g.checkInHora || "--:--"}`
+                        : partialArrival
+                        ? `Completar grupo (${arrivedMembers}/${g.integrantes.length} ingresaron)`
+                        : hasMembers && g.integrantes.length > 1
+                        ? `Marcar ingreso del grupo (${g.integrantes.length})`
                         : "Marcar ingreso al salón"}
                     </button>
                   )}
@@ -721,7 +885,7 @@ export function TutorPortal({
             })}
           </section>
         ) : (
-          /* VISTA ORGANIZADOR POR MESAS MEJORADA */
+          /* VISTA ORGANIZADOR POR MESAS */
           <div className="space-y-6">
             {/* 1) Mesas ya asignadas */}
             {assignedTables.length > 0 && (
@@ -731,8 +895,8 @@ export function TutorPortal({
                 </h2>
 
                 <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
-                  {assignedTables.map(([mesaKey, groupGuests]) => {
-                    const totalEnMesa = groupGuests.reduce((acc, g) => acc + g.totalPersonas, 0);
+                  {assignedTables.map(([mesaKey, entries]) => {
+                    const totalEnMesa = entries.reduce((acc, e) => acc + e.personas, 0);
                     const isPrincipal = mesaKey === "P";
 
                     return (
@@ -760,8 +924,8 @@ export function TutorPortal({
                                 {formatMesaTitle(mesaKey)}
                               </h3>
                               <p className="text-[11px] text-slate-500">
-                                {groupGuests.length}{" "}
-                                {groupGuests.length === 1 ? "grupo" : "grupos"}
+                                {entries.length}{" "}
+                                {entries.length === 1 ? "ubicación" : "ubicaciones"}
                               </p>
                             </div>
                           </div>
@@ -773,64 +937,69 @@ export function TutorPortal({
                                 : "bg-white text-slate-800 border-slate-300"
                             }`}
                           >
-                            {totalEnMesa} {totalEnMesa === 1 ? "pers." : "pers."}
+                            {totalEnMesa} pers.
                           </span>
                         </div>
 
-                        {/* Cada grupo separado visualmente en su propia tarjeta oscura */}
                         <div className="p-3 space-y-2.5 bg-slate-50/70 flex-1">
-                          {groupGuests.map((g) => (
+                          {entries.map((entry) => (
                             <div
-                              key={g.id}
+                              key={entry.entryId}
                               className="bg-slate-900 text-slate-100 rounded-xl border border-slate-800 p-3 space-y-2.5 shadow-xs"
                             >
                               <div className="flex items-start justify-between gap-2">
                                 <div className="min-w-0">
                                   <p className="text-sm font-bold text-white leading-snug break-words">
-                                    {g.nombre}
+                                    {entry.displayName}
                                   </p>
-                                  <p className="text-xs text-slate-400 mt-0.5">
-                                    <span className="text-slate-200 font-semibold">
-                                      {g.totalPersonas}{" "}
-                                      {g.totalPersonas === 1 ? "persona" : "personas"}
-                                    </span>{" "}
-                                    ({g.adultos}A · {g.ninos}N)
-                                  </p>
+                                  {entry.groupName && (
+                                    <p className="text-[11px] text-indigo-300 mt-0.5 truncate">
+                                      Grupo: {entry.groupName}
+                                    </p>
+                                  )}
+                                  <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                                    <span className="text-xs text-slate-300 font-semibold">
+                                      {entry.personas}{" "}
+                                      {entry.personas === 1 ? "persona" : "personas"}
+                                    </span>
+                                    {!entry.isIndividual && (
+                                      <span className="text-xs text-slate-400">
+                                        ({entry.adultos}A · {entry.ninos}N)
+                                      </span>
+                                    )}
+                                    {entry.menu && (
+                                      <span className="px-2 py-0.5 rounded bg-indigo-500/20 border border-indigo-400/30 text-indigo-200 text-[10px] font-semibold">
+                                        Menú {entry.menu}
+                                      </span>
+                                    )}
+                                  </div>
                                 </div>
 
-                                <div className="flex items-center gap-0.5 shrink-0">
-                                  <button
-                                    onClick={() => {
-                                      setEditingGuest(g);
-                                      setModalOpen(true);
-                                    }}
-                                    title="Editar invitado"
-                                    className="p-1 rounded-md text-slate-400 hover:text-indigo-300 hover:bg-slate-800 cursor-pointer"
-                                  >
-                                    <Pencil className="w-3.5 h-3.5" />
-                                  </button>
-                                  <button
-                                    onClick={() => setGuestToDelete(g)}
-                                    title="Eliminar invitado"
-                                    className="p-1 rounded-md text-slate-400 hover:text-rose-400 hover:bg-slate-800 cursor-pointer"
-                                  >
-                                    <Trash2 className="w-3.5 h-3.5" />
-                                  </button>
-                                </div>
+                                <button
+                                  onClick={() => openGuestEditor(entry.guest, entry.isIndividual)}
+                                  title="Editar invitado"
+                                  className="p-1 rounded-md text-slate-400 hover:text-indigo-300 hover:bg-slate-800 cursor-pointer shrink-0"
+                                >
+                                  <Pencil className="w-3.5 h-3.5" />
+                                </button>
                               </div>
 
-                              {g.dieta && (
+                              {entry.dieta && (
                                 <p className="text-[11px] text-amber-200 bg-amber-500/15 border border-amber-500/30 rounded-lg px-2 py-1 inline-flex items-center gap-1">
                                   <Utensils className="w-3 h-3 text-amber-400 shrink-0" />
-                                  {g.dieta}
+                                  {entry.dieta}
                                 </p>
                               )}
 
                               <div className="pt-1 border-t border-slate-800 flex items-center justify-between gap-2">
                                 <span className="text-[11px] text-slate-400">Mover a mesa:</span>
                                 <QuickMesaField
-                                  value={g.mesa}
-                                  onSave={(nuevaMesa) => updateMesa(g.id, nuevaMesa)}
+                                  value={entry.mesa}
+                                  onSave={(nuevaMesa) =>
+                                    entry.isIndividual
+                                      ? updateMemberMesa(entry.guest, entry.member.id, nuevaMesa)
+                                      : updateMesa(entry.guest.id, nuevaMesa)
+                                  }
                                 />
                               </div>
                             </div>
@@ -843,8 +1012,8 @@ export function TutorPortal({
               </section>
             )}
 
-            {/* 2) Pendientes de asignar mesa: cada grupo separado individualmente */}
-            {unassignedGuests.length > 0 && (
+            {/* 2) Pendientes de asignar mesa */}
+            {unassignedEntries.length > 0 && (
               <section className="bg-white rounded-2xl border-2 border-amber-400 p-5 shadow-sm space-y-4">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b-2 border-amber-200">
                   <div>
@@ -853,56 +1022,62 @@ export function TutorPortal({
                       Pendientes de asignar mesa
                     </h2>
                     <p className="text-xs text-slate-500 mt-0.5">
-                      Cada recuadro es un grupo independiente. Escribí un número de mesa o tocá{" "}
+                      Escribí un número de mesa o tocá{" "}
                       <strong className="text-slate-800">P</strong> para la Mesa Principal.
                     </p>
                   </div>
                   <span className="self-start sm:self-auto px-3 py-1 rounded-full bg-amber-100 border border-amber-300 text-amber-900 text-xs font-bold">
-                    {unassignedGuests.length}{" "}
-                    {unassignedGuests.length === 1 ? "grupo" : "grupos"} · {totalSinMesaPersonas}{" "}
-                    pers.
+                    {unassignedEntries.length}{" "}
+                    {unassignedEntries.length === 1 ? "pendiente" : "pendientes"} ·{" "}
+                    {totalSinMesaPersonas} pers.
                   </span>
                 </div>
 
                 <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-                  {unassignedGuests.map((g) => (
+                  {unassignedEntries.map((entry) => (
                     <div
-                      key={g.id}
+                      key={entry.entryId}
                       className="bg-slate-900 text-slate-100 rounded-xl border border-slate-800 p-4 flex flex-col justify-between gap-3 shadow-sm"
                     >
                       <div className="space-y-2">
                         <div className="flex items-start justify-between gap-2">
                           <div className="flex items-center gap-2.5 min-w-0">
                             <div className="w-9 h-9 rounded-xl bg-amber-500/20 border border-amber-400/30 text-amber-300 flex items-center justify-center font-bold text-xs shrink-0">
-                              {getInitials(g.nombre)}
+                              {getInitials(entry.displayName)}
                             </div>
                             <div className="min-w-0">
                               <p className="text-sm font-bold text-white leading-snug break-words">
-                                {g.nombre}
+                                {entry.displayName}
                               </p>
+                              {entry.groupName && (
+                                <p className="text-[11px] text-indigo-300 truncate">
+                                  Grupo: {entry.groupName}
+                                </p>
+                              )}
                               <p className="text-xs text-slate-400">
                                 <span className="text-slate-200 font-semibold">
-                                  {g.totalPersonas}{" "}
-                                  {g.totalPersonas === 1 ? "persona" : "personas"}
-                                </span>{" "}
-                                ({g.adultos}A · {g.ninos}N)
+                                  {entry.personas}{" "}
+                                  {entry.personas === 1 ? "persona" : "personas"}
+                                </span>
+                                {!entry.isIndividual && ` (${entry.adultos}A · ${entry.ninos}N)`}
+                                {entry.menu && ` · Menú ${entry.menu}`}
                               </p>
                             </div>
                           </div>
 
                           <button
-                            onClick={() => setGuestToDelete(g)}
-                            title="Eliminar invitado"
-                            className="p-1 rounded-md text-slate-400 hover:text-rose-400 hover:bg-slate-800 cursor-pointer shrink-0"
+                            onClick={() => openGuestEditor(entry.guest, true)}
+                            title="Editar / Dividir grupo"
+                            className="p-1 rounded-md text-slate-400 hover:text-indigo-300 hover:bg-slate-800 cursor-pointer shrink-0"
                           >
-                            <Trash2 className="w-3.5 h-3.5" />
+                            <Pencil className="w-3.5 h-3.5" />
                           </button>
                         </div>
 
-                        {g.dieta && (
+                        {entry.dieta && (
                           <p className="text-[11px] text-amber-200 bg-amber-500/15 border border-amber-500/30 rounded-lg px-2 py-1 inline-flex items-center gap-1">
                             <Utensils className="w-3 h-3 text-amber-400 shrink-0" />
-                            {g.dieta}
+                            {entry.dieta}
                           </p>
                         )}
                       </div>
@@ -910,8 +1085,12 @@ export function TutorPortal({
                       <div className="pt-2.5 border-t border-slate-800 flex items-center justify-between gap-2">
                         <span className="text-xs text-slate-400 font-medium">Asignar mesa:</span>
                         <QuickMesaField
-                          value={g.mesa}
-                          onSave={(nuevaMesa) => updateMesa(g.id, nuevaMesa)}
+                          value={entry.mesa}
+                          onSave={(nuevaMesa) =>
+                            entry.isIndividual
+                              ? updateMemberMesa(entry.guest, entry.member.id, nuevaMesa)
+                              : updateMesa(entry.guest.id, nuevaMesa)
+                          }
                         />
                       </div>
                     </div>
@@ -920,7 +1099,7 @@ export function TutorPortal({
               </section>
             )}
 
-            {assignedTables.length === 0 && unassignedGuests.length === 0 && (
+            {assignedTables.length === 0 && unassignedEntries.length === 0 && (
               <div className="bg-white rounded-2xl border-2 border-slate-400/80 p-12 text-center text-slate-500">
                 No hay invitados confirmados para organizar en mesas con este filtro.
               </div>
@@ -933,8 +1112,9 @@ export function TutorPortal({
       <GuestModal
         isOpen={modalOpen}
         guest={editingGuest}
+        autoExpandMembers={autoExpandMembers}
         onClose={() => setModalOpen(false)}
-        onSave={handleSaveGuestNormalized}
+        onSave={saveGuest}
       />
 
       {/* Modal de confirmación para eliminar invitado */}
