@@ -10,7 +10,7 @@ import {
 } from "firebase/firestore";
 import { getEventFirebase } from "../firebase/eventManager";
 
-export const MENU_OPTIONS = ["Adulto", "Juvenil", "Infantil"];
+export const MENU_OPTIONS = ["Adulto", "Juvenil", "Infantil", "Especial"];
 
 export function normalizeMesaValue(raw) {
   const clean = String(raw || "").trim();
@@ -102,23 +102,29 @@ function extractNombre(data, configuredKey) {
 export function buildDefaultIntegrantes(
   nombreGrupo,
   adultos,
+  juveniles,
   ninos,
   defaultMesa = "",
   defaultCheckIn = false,
-  defaultCheckInHora = null
+  defaultCheckInHora = null,
+  defaultDieta = ""
 ) {
-  const total = Math.max(1, Number(adultos || 0) + Number(ninos || 0));
+  const total = Math.max(
+    1,
+    Number(adultos || 0) + Number(juveniles || 0) + Number(ninos || 0)
+  );
   const splitNames = String(nombreGrupo || "")
-    .split(/[,;]+/)
+    .split(/[,;\n]+|\s+(?:y|e|&)\s+/i)
     .map((s) => s.trim())
     .filter(Boolean);
 
   const cleanMesa = normalizeMesaValue(defaultMesa);
+  const hasAutoEspecial = Boolean(normalizeDieta(defaultDieta));
 
   return Array.from({ length: total }, (_, idx) => {
     let personName = splitNames[idx];
     if (!personName) {
-      if (splitNames.length === 1 && total > 1) {
+      if (splitNames.length >= 1 && total > 1) {
         personName = `${splitNames[0]} (Acompañante ${idx + 1})`;
       } else {
         personName = `Invitado ${idx + 1}`;
@@ -129,11 +135,86 @@ export function buildDefaultIntegrantes(
       id: `m_${Date.now()}_${idx}`,
       nombre: personName,
       mesa: cleanMesa,
-      menu: "",
+      menu: idx === 0 && hasAutoEspecial ? "Especial" : "",
       checkIn: Boolean(defaultCheckIn),
       checkInHora: defaultCheckIn ? defaultCheckInHora || null : null,
     };
   });
+}
+
+export function getGuestMesaInfo(guest) {
+  const groupMesa = normalizeMesaValue(guest.mesa);
+  if (Array.isArray(guest.integrantes) && guest.integrantes.length > 0) {
+    const effective = guest.integrantes.map((m) =>
+      normalizeMesaValue(m.mesa || groupMesa)
+    );
+    const assigned = effective.filter(Boolean);
+    const uniqueTitles = [...new Set(assigned.map((k) => formatMesaTitle(k)))];
+    return {
+      hasAnyMesa: assigned.length > 0,
+      allHaveMesa: assigned.length === guest.integrantes.length,
+      uniqueTitles,
+      isSplit: uniqueTitles.length > 1,
+    };
+  }
+
+  return {
+    hasAnyMesa: Boolean(groupMesa),
+    allHaveMesa: Boolean(groupMesa),
+    uniqueTitles: groupMesa ? [formatMesaTitle(groupMesa)] : [],
+    isSplit: false,
+  };
+}
+
+export function getGuestMenuInfo(guest) {
+  const hasInvitationSpecial = Boolean(guest.dieta && guest.dieta.trim() !== "");
+
+  if (!Array.isArray(guest.integrantes) || guest.integrantes.length === 0) {
+    if (hasInvitationSpecial) {
+      return {
+        hasAnyMenu: true,
+        allHaveMenu: guest.totalPersonas <= 1,
+        hasEspecial: true,
+        counts: { Especial: 1 },
+        summaryText: "Especial",
+      };
+    }
+
+    return {
+      hasAnyMenu: false,
+      allHaveMenu: false,
+      hasEspecial: false,
+      counts: {},
+      summaryText: "",
+    };
+  }
+
+  const assigned = guest.integrantes.filter(
+    (m) => m.menu && MENU_OPTIONS.includes(m.menu)
+  );
+  const counts = {};
+  assigned.forEach((m) => {
+    counts[m.menu] = (counts[m.menu] || 0) + 1;
+  });
+
+  if (hasInvitationSpecial && !counts.Especial) {
+    counts.Especial = 1;
+  }
+
+  const entries = Object.entries(counts);
+  const totalCovered = Object.values(counts).reduce((acc, n) => acc + n, 0);
+  const summaryText =
+    guest.integrantes.length === 1 && entries.length === 1
+      ? entries[0][0]
+      : entries.map(([menu, qty]) => `${qty} ${menu}`).join(" · ");
+
+  return {
+    hasAnyMenu: entries.length > 0,
+    allHaveMenu: totalCovered >= guest.integrantes.length,
+    hasEspecial: Boolean(counts.Especial) || hasInvitationSpecial,
+    counts,
+    summaryText,
+  };
 }
 
 export function useGuests(activeEvent, eventUser) {
@@ -175,9 +256,13 @@ export function useGuests(activeEvent, eventUser) {
             "dieta",
             "menuEspecial",
             "menu_especial",
-            "menu",
+            "menúEspecial",
+            "menuespecial",
+            "tipoMenu",
+            "tipo_menu",
             "restricciones",
             "restriccionAlimenticia",
+            "restriccion_alimenticia",
             "alergias",
           ]);
           const comentariosInfo = pickFirstValue(data, [
@@ -194,17 +279,28 @@ export function useGuests(activeEvent, eventUser) {
           const adultosKey = [c.adultos, "adultos", "cantidadAdultos", "mayores"].find(
             (k) => k && data[k] !== undefined
           );
+          const juvenilesKey = [
+            c.juveniles,
+            "juveniles",
+            "cantidadJuveniles",
+            "adolescentes",
+          ].find((k) => k && data[k] !== undefined);
           const ninosKey = [c.ninos, "niños", "ninos", "cantidadNinos", "menores"].find(
             (k) => k && data[k] !== undefined
           );
 
-          const hasFamilyCounts = adultosKey !== undefined || ninosKey !== undefined;
+          const hasFamilyCounts =
+            adultosKey !== undefined ||
+            juvenilesKey !== undefined ||
+            ninosKey !== undefined;
+
           const adultos = hasFamilyCounts
             ? Number(data[adultosKey] || 0)
             : asistencia === "si"
             ? 1
             : 0;
-          const ninos = hasFamilyCounts ? Number(data[ninosKey] || 0) : 0;
+          const juveniles = juvenilesKey ? Number(data[juvenilesKey] || 0) : 0;
+          const ninos = ninosKey ? Number(data[ninosKey] || 0) : 0;
 
           const integrantes = Array.isArray(data.integrantes)
             ? data.integrantes.map((m, idx) => ({
@@ -218,7 +314,9 @@ export function useGuests(activeEvent, eventUser) {
             : [];
 
           const totalPersonas =
-            integrantes.length > 0 ? integrantes.length : adultos + ninos;
+            integrantes.length > 0
+              ? integrantes.length
+              : adultos + juveniles + ninos;
 
           const groupCheckIn =
             integrantes.length > 0
@@ -230,6 +328,7 @@ export function useGuests(activeEvent, eventUser) {
             nombre: nombreInfo.value,
             asistencia,
             adultos,
+            juveniles,
             ninos,
             totalPersonas,
             dieta: normalizeDieta(dietaInfo.value),
@@ -242,6 +341,7 @@ export function useGuests(activeEvent, eventUser) {
               nombre: nombreInfo.key || c.nombre || "nombre",
               asistencia: asistenciaInfo.key || c.asistencia || "asistencia",
               adultos: adultosKey || c.adultos || "adultos",
+              juveniles: juvenilesKey || c.juveniles || "juveniles",
               ninos: ninosKey || c.ninos || "niños",
               dieta: dietaInfo.key || c.dieta || "dieta",
               comentarios: comentariosInfo.key || c.comentarios || "comentarios",
@@ -266,16 +366,12 @@ export function useGuests(activeEvent, eventUser) {
     const confirmados = guests.filter((g) => g.asistencia === "si");
     const ausentes = guests.filter((g) => g.asistencia === "no");
     const totalAdultos = confirmados.reduce((acc, g) => acc + g.adultos, 0);
+    const totalJuveniles = confirmados.reduce((acc, g) => acc + g.juveniles, 0);
     const totalNinos = confirmados.reduce((acc, g) => acc + g.ninos, 0);
     const totalPersonas = confirmados.reduce((acc, g) => acc + g.totalPersonas, 0);
     const conDieta = confirmados.filter((g) => g.dieta && g.dieta.trim() !== "").length;
 
-    const sinMesa = confirmados.filter((g) => {
-      if (g.integrantes.length > 0) {
-        return g.integrantes.some((m) => !m.mesa);
-      }
-      return !g.mesa;
-    }).length;
+    const sinMesa = confirmados.filter((g) => !getGuestMesaInfo(g).allHaveMesa).length;
 
     const ingresados = confirmados.reduce((acc, g) => {
       if (g.integrantes.length > 0) {
@@ -284,14 +380,26 @@ export function useGuests(activeEvent, eventUser) {
       return acc + (g.checkIn ? g.totalPersonas : 0);
     }, 0);
 
-    const menuCounts = { Adulto: 0, Juvenil: 0, Infantil: 0, totalConMenu: 0 };
+    const menuCounts = {
+      Adulto: 0,
+      Juvenil: 0,
+      Infantil: 0,
+      Especial: 0,
+      totalConMenu: 0,
+    };
     confirmados.forEach((g) => {
+      let groupHasEspecial = false;
       g.integrantes.forEach((m) => {
         if (m.menu && menuCounts[m.menu] !== undefined) {
           menuCounts[m.menu] += 1;
           menuCounts.totalConMenu += 1;
+          if (m.menu === "Especial") groupHasEspecial = true;
         }
       });
+      if (!groupHasEspecial && g.dieta && g.dieta.trim() !== "") {
+        menuCounts.Especial += 1;
+        menuCounts.totalConMenu += 1;
+      }
     });
 
     return {
@@ -300,6 +408,7 @@ export function useGuests(activeEvent, eventUser) {
       gruposAusentes: ausentes.length,
       totalPersonas,
       totalAdultos,
+      totalJuveniles,
       totalNinos,
       conDieta,
       sinMesa,
@@ -308,47 +417,29 @@ export function useGuests(activeEvent, eventUser) {
     };
   }, [guests]);
 
-  // Check-in grupal (marca/desmarca a todo el grupo junto)
-  const toggleCheckIn = async (guest) => {
+  const toggleMemberCheckIn = async (guest, memberIndex) => {
     const { db } = getEventFirebase(activeEvent);
     const now = new Date().toLocaleTimeString("es-AR", {
       hour: "2-digit",
       minute: "2-digit",
     });
 
-    if (guest.integrantes && guest.integrantes.length > 0) {
-      const allIn = guest.integrantes.every((m) => m.checkIn);
-      const nextState = !allIn;
-      const updatedIntegrantes = guest.integrantes.map((m) => ({
-        ...m,
-        checkIn: nextState,
-        checkInHora: nextState ? m.checkInHora || now : null,
-      }));
+    const baseIntegrantes =
+      Array.isArray(guest.integrantes) && guest.integrantes.length > 0
+        ? guest.integrantes
+        : buildDefaultIntegrantes(
+            guest.nombre,
+            guest.adultos,
+            guest.juveniles,
+            guest.ninos,
+            guest.mesa,
+            guest.checkIn,
+            guest.checkInHora,
+            guest.dieta
+          );
 
-      await updateDoc(doc(db, activeEvent.coleccion, guest.id), {
-        checkIn: nextState,
-        checkInHora: nextState ? guest.checkInHora || now : null,
-        integrantes: updatedIntegrantes,
-      });
-    } else {
-      const nextState = !guest.checkIn;
-      await updateDoc(doc(db, activeEvent.coleccion, guest.id), {
-        checkIn: nextState,
-        checkInHora: nextState ? now : null,
-      });
-    }
-  };
-
-  // Check-in individual (marca/desmarca a una sola persona dentro del grupo)
-  const toggleMemberCheckIn = async (guest, memberId) => {
-    const { db } = getEventFirebase(activeEvent);
-    const now = new Date().toLocaleTimeString("es-AR", {
-      hour: "2-digit",
-      minute: "2-digit",
-    });
-
-    const updatedIntegrantes = (guest.integrantes || []).map((m) => {
-      if (m.id !== memberId) return m;
+    const updatedIntegrantes = baseIntegrantes.map((m, idx) => {
+      if (idx !== memberIndex) return m;
       const next = !m.checkIn;
       return {
         ...m,
@@ -368,14 +459,22 @@ export function useGuests(activeEvent, eventUser) {
     });
   };
 
-  // Asignar mesa a todo el grupo
   const updateMesa = async (guestId, mesa) => {
     const { db } = getEventFirebase(activeEvent);
     const cleanMesa = normalizeMesaValue(mesa);
-    await updateDoc(doc(db, activeEvent.coleccion, guestId), { mesa: cleanMesa });
+    const target = guests.find((g) => g.id === guestId);
+
+    const patch = { mesa: cleanMesa };
+    if (target && Array.isArray(target.integrantes) && target.integrantes.length === 1) {
+      patch.integrantes = target.integrantes.map((m) => ({
+        ...m,
+        mesa: cleanMesa,
+      }));
+    }
+
+    await updateDoc(doc(db, activeEvent.coleccion, guestId), patch);
   };
 
-  // Asignar mesa a un integrante individual del grupo
   const updateMemberMesa = async (guest, memberId, mesa) => {
     const { db } = getEventFirebase(activeEvent);
     const cleanMesa = normalizeMesaValue(mesa);
@@ -391,30 +490,36 @@ export function useGuests(activeEvent, eventUser) {
     const { db } = getEventFirebase(activeEvent);
     const existing = guestId ? guests.find((g) => g.id === guestId) : null;
     const k = existing?._keys || activeEvent.campos || {};
+    const isConfirmed = guestData.asistencia === "si";
 
-    const cleanIntegrantes = Array.isArray(guestData.integrantes)
-      ? guestData.integrantes.map((m, idx) => ({
-          id: m.id || `m_${Date.now()}_${idx}`,
-          nombre: String(m.nombre || `Invitado ${idx + 1}`).trim(),
-          mesa: normalizeMesaValue(m.mesa),
-          menu: MENU_OPTIONS.includes(m.menu) ? m.menu : "",
-          checkIn: Boolean(m.checkIn),
-          checkInHora: m.checkIn ? m.checkInHora || null : null,
-        }))
-      : [];
+    const cleanIntegrantes =
+      isConfirmed && Array.isArray(guestData.integrantes)
+        ? guestData.integrantes.map((m, idx) => ({
+            id: m.id || `m_${Date.now()}_${idx}`,
+            nombre: String(m.nombre || `Invitado ${idx + 1}`).trim(),
+            mesa: normalizeMesaValue(m.mesa),
+            menu: MENU_OPTIONS.includes(m.menu) ? m.menu : "",
+            checkIn: Boolean(m.checkIn),
+            checkInHora: m.checkIn ? m.checkInHora || null : null,
+          }))
+        : [];
 
     const payload = {
       [k.nombre || "nombre"]: guestData.nombre,
       [k.asistencia || "asistencia"]: guestData.asistencia,
-      [k.adultos || "adultos"]: Number(guestData.adultos || 0),
-      [k.ninos || "niños"]: Number(guestData.ninos || 0),
-      [k.dieta || "dieta"]: normalizeDieta(guestData.dieta),
-      [k.comentarios || "comentarios"]: guestData.comentarios || "",
-      mesa: normalizeMesaValue(guestData.mesa),
+      [k.adultos || "adultos"]: isConfirmed ? Number(guestData.adultos || 0) : 0,
+      [k.juveniles || "juveniles"]: isConfirmed ? Number(guestData.juveniles || 0) : 0,
+      [k.ninos || "niños"]: isConfirmed ? Number(guestData.ninos || 0) : 0,
+      [k.dieta || "dieta"]: isConfirmed ? normalizeDieta(guestData.dieta) : "",
+      [k.comentarios || "comentarios"]: isConfirmed ? guestData.comentarios || "" : "",
+      mesa: isConfirmed ? normalizeMesaValue(guestData.mesa) : "",
       integrantes: cleanIntegrantes,
     };
 
-    if (cleanIntegrantes.length > 0) {
+    if (!isConfirmed) {
+      payload.checkIn = false;
+      payload.checkInHora = null;
+    } else if (cleanIntegrantes.length > 0) {
       payload.checkIn = cleanIntegrantes.every((m) => m.checkIn);
     }
 
@@ -440,7 +545,6 @@ export function useGuests(activeEvent, eventUser) {
     stats,
     loading,
     error,
-    toggleCheckIn,
     toggleMemberCheckIn,
     updateMesa,
     updateMemberMesa,

@@ -62,14 +62,17 @@ function compareMesaKeys(a, b) {
   return a.localeCompare(b, "es", { numeric: true });
 }
 
-/**
- * Extrae la lista individual de integrantes de un registro:
- * - Si fue detallado en el panel, usa `guest.integrantes`.
- * - Si vino directo del formulario público, separa los nombres cargados
- *   y completa hasta llegar al total de personas confirmadas.
- */
+function formatMenuWithRestriction(menu, dieta) {
+  if (!menu) return "-";
+  if (menu === "Especial") {
+    return dieta && dieta !== "-" ? `Especial (${dieta})` : "Especial";
+  }
+  return menu;
+}
+
 function extractIndividualPeople(guest) {
   const defaultMesa = normalizeMesaValue(guest.mesa);
+  const hasInvitationSpecial = Boolean(guest.dieta && guest.dieta.trim() !== "");
 
   if (Array.isArray(guest.integrantes) && guest.integrantes.length > 0) {
     return guest.integrantes.map((m, idx) => ({
@@ -82,7 +85,9 @@ function extractIndividualPeople(guest) {
   const total = Math.max(
     1,
     Number(guest.totalPersonas || 0) ||
-      Number(guest.adultos || 0) + Number(guest.ninos || 0)
+      Number(guest.adultos || 0) +
+        Number(guest.juveniles || 0) +
+        Number(guest.ninos || 0)
   );
 
   const rawName = String(guest.nombre || "").trim();
@@ -104,19 +109,24 @@ function extractIndividualPeople(guest) {
     return {
       nombre: personName,
       mesaKey: defaultMesa,
-      menu: "",
+      menu: idx === 0 && hasInvitationSpecial ? "Especial" : "",
     };
   });
 }
 
 function buildGroupNamesCell(guest, people) {
+  const dieta = guest.dieta || "";
   if (people.length <= 1) {
-    const singleMenu = people[0]?.menu ? ` (${people[0].menu})` : "";
-    return `${people[0]?.nombre || guest.nombre}${singleMenu}`;
+    const m = people[0]?.menu;
+    const tag = m ? ` (${formatMenuWithRestriction(m, dieta)})` : "";
+    return `${people[0]?.nombre || guest.nombre}${tag}`;
   }
 
   return people
-    .map((p) => (p.menu ? `${p.nombre} (${p.menu})` : p.nombre))
+    .map((p) => {
+      if (!p.menu) return p.nombre;
+      return `${p.nombre} (${formatMenuWithRestriction(p.menu, dieta)})`;
+    })
     .join("\n");
 }
 
@@ -139,8 +149,8 @@ function buildGroupMesasCell(guest, people) {
 function summarizeMenuCounts(items) {
   const counts = {};
   items.forEach((it) => {
-    if (it.menu && it.menu !== "-") {
-      counts[it.menu] = (counts[it.menu] || 0) + 1;
+    if (it.rawMenu) {
+      counts[it.rawMenu] = (counts[it.rawMenu] || 0) + 1;
     }
   });
   const entries = Object.entries(counts);
@@ -151,6 +161,7 @@ function summarizeMenuCounts(items) {
 export function exportGuestsToExcel(guests, eventName = "Invitados") {
   let grandTotalInvitados = 0;
   let grandTotalAdultos = 0;
+  let grandTotalJuveniles = 0;
   let grandTotalNinos = 0;
 
   const preparedGroups = guests.map((g) => {
@@ -158,12 +169,16 @@ export function exportGuestsToExcel(guests, eventName = "Invitados") {
     const people = extractIndividualPeople(g);
 
     const totalGrupo = confirmed ? people.length : 0;
+    const juvenilesGrupo = confirmed ? Number(g.juveniles || 0) : 0;
     const ninosGrupo = confirmed ? Number(g.ninos || 0) : 0;
-    const adultosGrupo = confirmed ? Math.max(0, totalGrupo - ninosGrupo) : 0;
+    const adultosGrupo = confirmed
+      ? Math.max(0, totalGrupo - juvenilesGrupo - ninosGrupo)
+      : 0;
 
     if (confirmed) {
       grandTotalInvitados += totalGrupo;
       grandTotalAdultos += adultosGrupo;
+      grandTotalJuveniles += juvenilesGrupo;
       grandTotalNinos += ninosGrupo;
     }
 
@@ -173,6 +188,7 @@ export function exportGuestsToExcel(guests, eventName = "Invitados") {
       people,
       totalGrupo,
       adultosGrupo,
+      juvenilesGrupo,
       ninosGrupo,
     };
   });
@@ -186,11 +202,15 @@ export function exportGuestsToExcel(guests, eventName = "Invitados") {
     "Nombre/Grupo",
     "Asistencia",
     "Adultos",
+    "Juveniles",
     "Niños",
     "Total personas por grupo",
     "Mesa del grupo e individual",
+    "Restricción Alimenticia",
+    "Comentarios",
     "Total de invitados",
     "Total de adultos",
+    "Total Juveniles",
     "Total de Niños",
   ];
 
@@ -203,11 +223,15 @@ export function exportGuestsToExcel(guests, eventName = "Invitados") {
       makeCell(buildGroupNamesCell(item.guest, item.people), dataCellStyle("left", zebra)),
       makeCell(item.confirmed ? "Confirmado" : "No asiste", dataCellStyle("center", zebra)),
       makeCell(item.adultosGrupo, dataCellStyle("center", zebra)),
+      makeCell(item.juvenilesGrupo, dataCellStyle("center", zebra)),
       makeCell(item.ninosGrupo, dataCellStyle("center", zebra)),
       makeCell(item.totalGrupo, dataCellStyle("center", zebra)),
       makeCell(buildGroupMesasCell(item.guest, item.people), dataCellStyle("left", zebra)),
+      makeCell(item.guest.dieta || "-", dataCellStyle("left", zebra)),
+      makeCell(item.guest.comentarios || "-", dataCellStyle("left", zebra)),
       makeCell(idx === 0 ? grandTotalInvitados : "", dataCellStyle("center", zebra)),
       makeCell(idx === 0 ? grandTotalAdultos : "", dataCellStyle("center", zebra)),
+      makeCell(idx === 0 ? grandTotalJuveniles : "", dataCellStyle("center", zebra)),
       makeCell(idx === 0 ? grandTotalNinos : "", dataCellStyle("center", zebra)),
     ]);
     groupRowHeights.push({ hpt: Math.max(22, item.people.length * 17) });
@@ -221,11 +245,15 @@ export function exportGuestsToExcel(guests, eventName = "Invitados") {
       }),
       makeCell("", TOTAL_ROW_STYLE),
       makeCell(grandTotalAdultos, TOTAL_ROW_STYLE),
+      makeCell(grandTotalJuveniles, TOTAL_ROW_STYLE),
       makeCell(grandTotalNinos, TOTAL_ROW_STYLE),
       makeCell(grandTotalInvitados, TOTAL_ROW_STYLE),
       makeCell("", TOTAL_ROW_STYLE),
+      makeCell("", TOTAL_ROW_STYLE),
+      makeCell("", TOTAL_ROW_STYLE),
       makeCell(grandTotalInvitados, TOTAL_ROW_STYLE),
       makeCell(grandTotalAdultos, TOTAL_ROW_STYLE),
+      makeCell(grandTotalJuveniles, TOTAL_ROW_STYLE),
       makeCell(grandTotalNinos, TOTAL_ROW_STYLE),
     ]);
     groupRowHeights.push({ hpt: 26 });
@@ -233,26 +261,33 @@ export function exportGuestsToExcel(guests, eventName = "Invitados") {
 
   const wsGroups = XLSX.utils.aoa_to_sheet(groupAoA);
   wsGroups["!cols"] = [
-    { wch: 36 },
+    { wch: 38 },
     { wch: 15 },
     { wch: 11 },
+    { wch: 12 },
     { wch: 11 },
     { wch: 24 },
-    { wch: 34 },
-    { wch: 19 },
+    { wch: 32 },
+    { wch: 24 },
+    { wch: 28 },
     { wch: 18 },
+    { wch: 17 },
+    { wch: 17 },
     { wch: 16 },
   ];
   wsGroups["!rows"] = groupRowHeights;
   XLSX.utils.book_append_sheet(workbook, wsGroups, "Resumen por Grupo");
 
   // =========================================================
-  // Prepara el listado individual de confirmados (para Pestañas 2 y 3)
+  // Prepara listado individual de confirmados (Pestañas 2 y 3)
   // =========================================================
   const individualItems = [];
   preparedGroups
     .filter((item) => item.confirmed)
     .forEach((item, groupOrder) => {
+      const dieta = item.guest.dieta || "-";
+      const comentarios = item.guest.comentarios || "-";
+
       item.people.forEach((person, memberOrder) => {
         individualItems.push({
           mesaSort: person.mesaKey,
@@ -261,9 +296,10 @@ export function exportGuestsToExcel(guests, eventName = "Invitados") {
           invitado: person.nombre,
           grupo: item.guest.nombre,
           mesa: formatMesaTitle(person.mesaKey) || "Sin asignar",
-          menu: person.menu || "-",
-          dieta: item.guest.dieta || "-",
-          comentarios: item.guest.comentarios || "-",
+          rawMenu: person.menu || "",
+          menuDisplay: formatMenuWithRestriction(person.menu, item.guest.dieta),
+          dieta,
+          comentarios,
         });
       });
     });
@@ -304,7 +340,7 @@ export function exportGuestsToExcel(guests, eventName = "Invitados") {
       indAoA.push([
         makeCell(row.invitado, dataCellStyle("left", zebra)),
         makeCell(row.mesa, dataCellStyle("center", zebra)),
-        makeCell(row.menu, dataCellStyle("center", zebra)),
+        makeCell(row.menuDisplay, dataCellStyle("center", zebra)),
         makeCell(row.dieta, dataCellStyle("left", zebra)),
         makeCell(row.comentarios, dataCellStyle("left", zebra)),
       ]);
@@ -316,7 +352,7 @@ export function exportGuestsToExcel(guests, eventName = "Invitados") {
   wsIndividual["!cols"] = [
     { wch: 32 },
     { wch: 18 },
-    { wch: 18 },
+    { wch: 24 },
     { wch: 26 },
     { wch: 34 },
   ];
@@ -324,7 +360,7 @@ export function exportGuestsToExcel(guests, eventName = "Invitados") {
   XLSX.utils.book_append_sheet(workbook, wsIndividual, "Detalle Individual");
 
   // =========================================================
-  // PESTAÑA 3: Grupo de Mesas (Mesa Principal, Mesa 1, Mesa 2...)
+  // PESTAÑA 3: Grupo de Mesas
   // =========================================================
   const mesasMap = new Map();
   individualItems.forEach((item) => {
@@ -342,7 +378,7 @@ export function exportGuestsToExcel(guests, eventName = "Invitados") {
     "Invitado",
     "Tipo de Menú",
     "Restricción Alimenticia",
-    "Grupo / Familia",
+    "Comentarios",
   ];
 
   const mesaGroupAoA = [mesaGroupHeaders.map((h) => makeCell(h, HEADER_STYLE))];
@@ -359,7 +395,6 @@ export function exportGuestsToExcel(guests, eventName = "Invitados") {
     mesaGroupHeights.push({ hpt: 22 });
   } else {
     sortedMesaEntries.forEach(([mesaKey, members], blockIdx) => {
-      // Fila separadora visual entre mesa y mesa
       if (blockIdx > 0) {
         mesaGroupAoA.push(["", "", "", "", ""]);
         mesaGroupHeights.push({ hpt: 12 });
@@ -392,7 +427,6 @@ export function exportGuestsToExcel(guests, eventName = "Invitados") {
         alignment: { horizontal: "center", vertical: "center" },
       };
 
-      // Encabezado de cada Mesa con total de integrantes y resumen de menús
       mesaGroupAoA.push([
         makeCell(mesaTitle.toUpperCase(), bannerStyleCenter),
         makeCell(
@@ -405,15 +439,14 @@ export function exportGuestsToExcel(guests, eventName = "Invitados") {
       ]);
       mesaGroupHeights.push({ hpt: 25 });
 
-      // Integrantes de esa mesa (uno abajo del otro)
       members.forEach((m, mIdx) => {
         const zebra = mIdx % 2 === 1;
         mesaGroupAoA.push([
           makeCell(mesaTitle, dataCellStyle("center", zebra)),
           makeCell(m.invitado, dataCellStyle("left", zebra)),
-          makeCell(m.menu, dataCellStyle("center", zebra)),
+          makeCell(m.menuDisplay, dataCellStyle("center", zebra)),
           makeCell(m.dieta, dataCellStyle("left", zebra)),
-          makeCell(m.grupo, dataCellStyle("left", zebra)),
+          makeCell(m.comentarios, dataCellStyle("left", zebra)),
         ]);
         mesaGroupHeights.push({ hpt: 21 });
       });
@@ -424,16 +457,13 @@ export function exportGuestsToExcel(guests, eventName = "Invitados") {
   wsMesaGroups["!cols"] = [
     { wch: 20 },
     { wch: 32 },
-    { wch: 22 },
+    { wch: 24 },
     { wch: 26 },
-    { wch: 30 },
+    { wch: 32 },
   ];
   wsMesaGroups["!rows"] = mesaGroupHeights;
   XLSX.utils.book_append_sheet(workbook, wsMesaGroups, "Grupo de Mesas");
 
-  // =========================================================
-  // Descarga del archivo
-  // =========================================================
   const safeName = eventName.replace(/[^a-zA-Z0-9_-]/g, "_");
   const fecha = new Date().toISOString().slice(0, 10);
   XLSX.writeFile(workbook, `${safeName}_${fecha}.xlsx`);

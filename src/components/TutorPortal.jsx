@@ -5,8 +5,11 @@ import {
   useGuests,
   normalizeMesaValue,
   formatMesaTitle,
+  getGuestMesaInfo,
+  getGuestMenuInfo,
 } from "../hooks/useGuests";
 import { GuestModal } from "./GuestModal";
+import { CheckInView } from "./CheckInView";
 import { exportGuestsToExcel } from "../utils/exportExcel";
 import {
   Calendar,
@@ -25,13 +28,13 @@ import {
   ArrowLeft,
   Lock,
   Sparkles,
-  Check,
   Crown,
   AlertTriangle,
   X,
   Eye,
   EyeOff,
-  Split,
+  UserCheck,
+  UtensilsCrossed,
 } from "lucide-react";
 
 function getInitials(name = "") {
@@ -135,6 +138,7 @@ export function TutorPortal({
   const [unlockError, setUnlockError] = useState("");
   const [unlocking, setUnlocking] = useState(false);
 
+  const [activeTab, setActiveTab] = useState("guests");
   const [viewMode, setViewMode] = useState("cards");
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState("todos");
@@ -142,7 +146,6 @@ export function TutorPortal({
   const [editingGuest, setEditingGuest] = useState(null);
   const [autoExpandMembers, setAutoExpandMembers] = useState(false);
 
-  // Modal de confirmación de borrado
   const [guestToDelete, setGuestToDelete] = useState(null);
   const [deleting, setDeleting] = useState(false);
 
@@ -178,7 +181,6 @@ export function TutorPortal({
     stats,
     loading: guestsLoading,
     error: guestsError,
-    toggleCheckIn,
     toggleMemberCheckIn,
     updateMesa,
     updateMemberMesa,
@@ -220,18 +222,14 @@ export function TutorPortal({
   const filteredGuests = useMemo(() => {
     const q = search.trim().toLowerCase();
     return guests.filter((g) => {
-      const hasMembers = g.integrantes.length > 0;
-      const hasAnyUnassigned = hasMembers
-        ? g.integrantes.some((m) => !m.mesa)
-        : !g.mesa;
+      const mesaInfo = getGuestMesaInfo(g);
 
       if (filter === "confirmados" && g.asistencia !== "si") return false;
       if (filter === "ausentes" && g.asistencia !== "no") return false;
       if (filter === "dieta" && (!g.dieta || g.dieta.trim() === "")) return false;
-      if (filter === "sin_mesa" && (g.asistencia !== "si" || !hasAnyUnassigned)) {
+      if (filter === "sin_mesa" && (g.asistencia !== "si" || mesaInfo.allHaveMesa)) {
         return false;
       }
-      if (filter === "pendientes" && (g.asistencia !== "si" || g.checkIn)) return false;
 
       if (!q) return true;
       const groupMesaTitle = g.mesa ? formatMesaTitle(g.mesa).toLowerCase() : "";
@@ -254,7 +252,6 @@ export function TutorPortal({
     });
   }, [guests, search, filter]);
 
-  // Construye las entradas de asiento para "Por Mesas" (individuales si están detallados, o grupales)
   const { assignedTables, unassignedEntries } = useMemo(() => {
     const map = new Map();
     const unassigned = [];
@@ -273,6 +270,7 @@ export function TutorPortal({
             groupName: g.integrantes.length > 1 ? g.nombre : null,
             personas: 1,
             adultos: null,
+            juveniles: null,
             ninos: null,
             mesa: mesaKey,
             menu: m.menu || "",
@@ -296,9 +294,10 @@ export function TutorPortal({
           groupName: null,
           personas: g.totalPersonas,
           adultos: g.adultos,
+          juveniles: g.juveniles,
           ninos: g.ninos,
           mesa: mesaKey,
-          menu: "",
+          menu: g.dieta ? "Especial" : "",
           dieta: g.dieta,
         };
         if (!mesaKey) {
@@ -409,13 +408,25 @@ export function TutorPortal({
     );
   }
 
+  if (activeTab === "checkin") {
+    return (
+      <CheckInView
+        eventName={activeEvent.nombre}
+        accentColor={accent}
+        guests={guests}
+        stats={stats}
+        onToggleMemberCheckIn={toggleMemberCheckIn}
+        onBack={() => setActiveTab("guests")}
+      />
+    );
+  }
+
   const filterChips = [
     { id: "todos", label: `Todos (${stats.totalRegistros})` },
     { id: "confirmados", label: `Confirmados (${stats.gruposConfirmados})` },
     { id: "ausentes", label: `No asisten (${stats.gruposAusentes})` },
-    { id: "dieta", label: `Menú especial (${stats.conDieta})` },
+    { id: "dieta", label: `Menú especial / Dieta (${stats.conDieta})` },
     { id: "sin_mesa", label: `Sin mesa (${stats.sinMesa})` },
-    { id: "pendientes", label: "Falta ingresar" },
   ];
 
   const totalSinMesaPersonas = unassignedEntries.reduce((acc, e) => acc + e.personas, 0);
@@ -487,6 +498,15 @@ export function TutorPortal({
                 <UserPlus className="w-4 h-4" />
                 Agregar invitado
               </button>
+
+              <button
+                onClick={() => setActiveTab("checkin")}
+                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-400 hover:bg-emerald-300 text-slate-950 border-2 border-emerald-500 text-sm font-bold shadow-sm transition cursor-pointer"
+              >
+                <UserCheck className="w-4 h-4" />
+                Check-in
+              </button>
+
               <button
                 onClick={() => exportGuestsToExcel(filteredGuests, activeEvent.nombre)}
                 disabled={filteredGuests.length === 0}
@@ -507,7 +527,7 @@ export function TutorPortal({
           </div>
         )}
 
-        {/* Resumen visual (bordes remarcados) */}
+        {/* Resumen visual */}
         <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           <div className="bg-white rounded-2xl border-2 border-slate-400/80 p-5 shadow-sm">
             <div className="flex items-center justify-between">
@@ -517,9 +537,12 @@ export function TutorPortal({
               <Users className="w-5 h-5 text-indigo-500" />
             </div>
             <p className="text-3xl font-extrabold text-slate-900 mt-2">{stats.totalPersonas}</p>
-            <div className="flex items-center gap-2 mt-2 text-xs font-medium">
+            <div className="flex flex-wrap items-center gap-1.5 mt-2 text-xs font-medium">
               <span className="px-2 py-0.5 rounded-md bg-indigo-50 border border-indigo-200 text-indigo-700">
                 {stats.totalAdultos} adultos
+              </span>
+              <span className="px-2 py-0.5 rounded-md bg-violet-50 border border-violet-200 text-violet-700">
+                {stats.totalJuveniles} juveniles
               </span>
               <span className="px-2 py-0.5 rounded-md bg-fuchsia-50 border border-fuchsia-200 text-fuchsia-700">
                 {stats.totalNinos} niños
@@ -552,7 +575,7 @@ export function TutorPortal({
             {stats.menuCounts.totalConMenu > 0 ? (
               <p className="text-[11px] text-slate-600 mt-2 font-medium">
                 {stats.menuCounts.Adulto} Ad · {stats.menuCounts.Juvenil} Juv ·{" "}
-                {stats.menuCounts.Infantil} Inf
+                {stats.menuCounts.Infantil} Inf · {stats.menuCounts.Especial} Esp
               </p>
             ) : (
               <p className="text-xs text-slate-500 mt-2">
@@ -583,7 +606,7 @@ export function TutorPortal({
           </div>
         </section>
 
-        {/* Buscador, filtros y selector de vista (bordes remarcados) */}
+        {/* Buscador, filtros y selector de vista */}
         <section className="bg-white rounded-2xl border-2 border-slate-400/80 p-4 shadow-sm space-y-4">
           <div className="flex flex-col md:flex-row gap-3 justify-between">
             <div className="relative flex-1 max-w-lg">
@@ -652,25 +675,15 @@ export function TutorPortal({
           <section className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
             {filteredGuests.map((g) => {
               const confirmed = g.asistencia === "si";
-              const hasMembers = g.integrantes.length > 0;
-              const arrivedMembers = hasMembers
-                ? g.integrantes.filter((m) => m.checkIn).length
-                : g.checkIn
-                ? g.totalPersonas
-                : 0;
-              const partialArrival =
-                hasMembers && arrivedMembers > 0 && arrivedMembers < g.integrantes.length;
+              const mesaInfo = getGuestMesaInfo(g);
+              const menuInfo = getGuestMenuInfo(g);
+              const showAddMesaBtn = confirmed && !mesaInfo.allHaveMesa;
+              const showAddMenuBtn = confirmed && !menuInfo.allHaveMenu;
 
               return (
                 <article
                   key={g.id}
-                  className={`bg-slate-900 text-slate-100 rounded-2xl border p-5 shadow-md flex flex-col justify-between gap-4 transition ${
-                    g.checkIn
-                      ? "border-sky-400 ring-2 ring-sky-400/30"
-                      : partialArrival
-                      ? "border-sky-500/60"
-                      : "border-slate-800 hover:border-slate-700"
-                  }`}
+                  className="bg-slate-900 text-slate-100 rounded-2xl border border-slate-800 hover:border-slate-700 p-5 shadow-md flex flex-col justify-between gap-4 transition"
                 >
                   <div className="space-y-3.5">
                     <div className="flex items-start justify-between gap-3">
@@ -703,7 +716,7 @@ export function TutorPortal({
                       <div className="flex items-center gap-1 shrink-0">
                         <button
                           onClick={() => openGuestEditor(g, false)}
-                          title="Editar datos"
+                          title="Editar invitado, mesa o menú"
                           className="p-1.5 rounded-lg text-slate-400 hover:text-indigo-300 hover:bg-slate-800 cursor-pointer transition"
                         >
                           <Pencil className="w-4 h-4" />
@@ -720,134 +733,114 @@ export function TutorPortal({
 
                     <div className="border-t border-slate-800" />
 
-                    {/* Si NO está detallado por integrante: mesa grupal + botón rápido para dividir */}
-                    {confirmed && !hasMembers && (
-                      <div className="space-y-2.5">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex items-center gap-1.5 text-xs">
-                            <span className="px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-700 text-slate-100 font-bold">
-                              {g.totalPersonas}{" "}
-                              {g.totalPersonas === 1 ? "persona" : "personas"}
-                            </span>
-                            <span className="text-slate-400">
-                              ({g.adultos}A · {g.ninos}N)
-                            </span>
-                          </div>
-
-                          <QuickMesaField
-                            value={g.mesa}
-                            onSave={(nuevaMesa) => updateMesa(g.id, nuevaMesa)}
-                          />
+                    {/* Cantidad de personas y mesa única si aplica */}
+                    {confirmed && (
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                          <span className="px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-700 text-slate-100 font-bold">
+                            {g.totalPersonas} {g.totalPersonas === 1 ? "persona" : "personas"}
+                          </span>
+                          <span className="text-slate-400">
+                            ({g.adultos}A · {g.juveniles}J · {g.ninos}N)
+                          </span>
                         </div>
 
-                        <button
-                          type="button"
-                          onClick={() => openGuestEditor(g, true)}
-                          className="inline-flex items-center gap-1.5 text-[11px] font-medium text-indigo-300 hover:text-indigo-200 cursor-pointer"
-                        >
-                          <Split className="w-3.5 h-3.5" />
-                          {g.totalPersonas > 1
-                            ? "Separar mesas o elegir menú por integrante"
-                            : "Elegir tipo de menú (Adulto / Juvenil / Infantil)"}
-                        </button>
+                        {mesaInfo.hasAnyMesa && !mesaInfo.isSplit && (
+                          <span
+                            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-bold border ${
+                              mesaInfo.uniqueTitles[0] === "Mesa Principal"
+                                ? "bg-amber-400 text-slate-950 border-amber-300"
+                                : "bg-indigo-500/20 text-indigo-200 border-indigo-400/40"
+                            }`}
+                          >
+                            {mesaInfo.uniqueTitles[0] === "Mesa Principal" ? (
+                              <Crown className="w-3.5 h-3.5" />
+                            ) : (
+                              <Armchair className="w-3.5 h-3.5" />
+                            )}
+                            {mesaInfo.uniqueTitles[0]}
+                          </span>
+                        )}
                       </div>
                     )}
 
-                    {/* Si ESTÁ detallado por integrante: lista con check-in individual, mesa y menú */}
-                    {confirmed && hasMembers && (
-                      <div className="space-y-2">
-                        <div className="flex items-center justify-between text-[11px] text-slate-400">
-                          <span>
-                            Integrantes ({arrivedMembers}/{g.integrantes.length} ingresaron)
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => openGuestEditor(g, true)}
-                            className="text-indigo-300 hover:underline font-medium cursor-pointer"
-                          >
-                            Editar mesas / menús
-                          </button>
-                        </div>
-
-                        <div className="space-y-1.5">
+                    {/* Desglose individual cuando el grupo tiene integrantes detallados */}
+                    {confirmed &&
+                      g.integrantes.length > 1 &&
+                      (mesaInfo.isSplit || menuInfo.hasAnyMenu) && (
+                        <div className="space-y-1.5 bg-slate-800/60 border border-slate-800 rounded-xl p-2.5">
                           {g.integrantes.map((m) => {
-                            const effectiveMesa = normalizeMesaValue(m.mesa || g.mesa);
+                            const effMesa = normalizeMesaValue(m.mesa || g.mesa);
                             return (
                               <div
                                 key={m.id}
-                                className={`flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl border text-xs transition ${
-                                  m.checkIn
-                                    ? "bg-sky-500/15 border-sky-400/40"
-                                    : "bg-slate-800/80 border-slate-700/80"
-                                }`}
+                                className="flex items-center justify-between gap-2 text-xs"
                               >
-                                <button
-                                  type="button"
-                                  onClick={() => toggleMemberCheckIn(g, m.id)}
-                                  title={
-                                    m.checkIn
-                                      ? `Ingresó (${m.checkInHora || "OK"}) - Clic para desmarcar`
-                                      : "Marcar ingreso individual"
-                                  }
-                                  className="flex items-center gap-2 min-w-0 text-left cursor-pointer group"
-                                >
-                                  <span
-                                    className={`w-5 h-5 rounded-md flex items-center justify-center shrink-0 border transition ${
-                                      m.checkIn
-                                        ? "bg-sky-500 border-sky-400 text-white"
-                                        : "bg-slate-900 border-slate-600 text-transparent group-hover:border-sky-400"
-                                    }`}
-                                  >
-                                    <Check className="w-3.5 h-3.5" />
-                                  </span>
-                                  <span
-                                    className={`truncate font-medium ${
-                                      m.checkIn ? "text-sky-200" : "text-slate-100"
-                                    }`}
-                                  >
-                                    {m.nombre}
-                                  </span>
-                                </button>
-
+                                <span className="text-slate-200 font-medium truncate">
+                                  {m.nombre}
+                                </span>
                                 <div className="flex items-center gap-1.5 shrink-0">
                                   {m.menu && (
-                                    <span className="px-1.5 py-0.5 rounded bg-indigo-500/20 border border-indigo-400/30 text-indigo-200 text-[10px] font-semibold">
+                                    <span
+                                      className={`px-2 py-0.5 rounded text-[10px] font-semibold border ${
+                                        m.menu === "Especial"
+                                          ? "bg-amber-500/20 border-amber-400/40 text-amber-200"
+                                          : "bg-fuchsia-500/20 border-fuchsia-400/30 text-fuchsia-200"
+                                      }`}
+                                    >
                                       {m.menu}
                                     </span>
                                   )}
-                                  {effectiveMesa ? (
+                                  {effMesa && (
                                     <span
                                       className={`px-2 py-0.5 rounded text-[10px] font-bold border ${
-                                        effectiveMesa === "P"
-                                          ? "bg-amber-400/20 border-amber-400/50 text-amber-200"
+                                        effMesa === "P"
+                                          ? "bg-amber-400 text-slate-950 border-amber-300"
                                           : "bg-slate-900 border-slate-700 text-slate-300"
                                       }`}
                                     >
-                                      {effectiveMesa === "P" ? "Principal" : `M.${effectiveMesa}`}
+                                      {effMesa === "P" ? "Principal" : `Mesa ${effMesa}`}
                                     </span>
-                                  ) : (
-                                    <span className="text-[10px] text-amber-400/80">S/M</span>
                                   )}
                                 </div>
                               </div>
                             );
                           })}
                         </div>
-                      </div>
-                    )}
+                      )}
 
-                    {g.dieta && (
-                      <div className="flex items-start gap-2 p-2.5 rounded-xl bg-amber-500/15 border border-amber-500/30 text-amber-200 text-xs">
+                    {/* Etiqueta de Menú cuando es 1 persona o cuando viene directo de la invitación */}
+                    {confirmed &&
+                      menuInfo.hasAnyMenu &&
+                      g.integrantes.length <= 1 && (
+                        <div className="flex items-center gap-2 text-xs">
+                          <span
+                            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg font-semibold border ${
+                              menuInfo.hasEspecial
+                                ? "bg-amber-500/20 border-amber-400/40 text-amber-200"
+                                : "bg-fuchsia-500/20 border-fuchsia-400/30 text-fuchsia-200"
+                            }`}
+                          >
+                            <UtensilsCrossed className="w-3.5 h-3.5" />
+                            Menú {menuInfo.summaryText}
+                          </span>
+                        </div>
+                      )}
+
+                    {/* Detalle de Menú Especial / Restricción alimenticia */}
+                    {(menuInfo.hasEspecial || g.dieta) && (
+                      <div className="flex items-start gap-2 p-2.5 rounded-xl bg-amber-500/15 border border-amber-500/40 text-amber-200 text-xs">
                         <Utensils className="w-4 h-4 shrink-0 text-amber-400 mt-0.5" />
                         <div>
-                          <span className="font-semibold text-amber-300 block">
-                            Menú / Restricción:
+                          <span className="font-bold text-amber-300 block">
+                            Menú Especial · Restricción:
                           </span>
-                          <span>{g.dieta}</span>
+                          <span>{g.dieta || "Sin detalle especificado"}</span>
                         </div>
                       </div>
                     )}
 
+                    {/* Comentario si tiene */}
                     {g.comentarios && (
                       <div className="flex items-start gap-2 p-2.5 rounded-xl bg-slate-800/80 border border-slate-700 text-slate-300 text-xs">
                         <MessageSquare className="w-4 h-4 shrink-0 text-slate-400 mt-0.5" />
@@ -856,29 +849,31 @@ export function TutorPortal({
                     )}
                   </div>
 
-                  {/* Botón maestro de Check-in del grupo */}
-                  {confirmed && (
-                    <button
-                      onClick={() => toggleCheckIn(g)}
-                      className={`w-full py-2.5 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer ${
-                        g.checkIn
-                          ? "bg-sky-500 text-white hover:bg-sky-400 shadow-sm"
-                          : partialArrival
-                          ? "bg-sky-900/70 text-sky-200 border border-sky-500/50 hover:bg-sky-800"
-                          : "bg-slate-800 text-slate-200 border border-slate-700 hover:bg-slate-700"
-                      }`}
-                    >
-                      <Check className="w-4 h-4" />
-                      {g.checkIn
-                        ? hasMembers && g.integrantes.length > 1
-                          ? `Ingresaron todos (${g.integrantes.length}/${g.integrantes.length})`
-                          : `Ingresó a las ${g.checkInHora || "--:--"}`
-                        : partialArrival
-                        ? `Completar grupo (${arrivedMembers}/${g.integrantes.length} ingresaron)`
-                        : hasMembers && g.integrantes.length > 1
-                        ? `Marcar ingreso del grupo (${g.integrantes.length})`
-                        : "Marcar ingreso al salón"}
-                    </button>
+                  {/* Botones llamativos "Agregar Mesa" y "Agregar Menú" */}
+                  {(showAddMesaBtn || showAddMenuBtn) && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+                      {showAddMesaBtn && (
+                        <button
+                          type="button"
+                          onClick={() => openGuestEditor(g, g.totalPersonas > 1)}
+                          className="w-full py-2.5 px-3 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold text-xs flex items-center justify-center gap-1.5 shadow-sm transition cursor-pointer"
+                        >
+                          <Armchair className="w-4 h-4" />
+                          Agregar Mesa
+                        </button>
+                      )}
+
+                      {showAddMenuBtn && (
+                        <button
+                          type="button"
+                          onClick={() => openGuestEditor(g, g.totalPersonas > 1)}
+                          className="w-full py-2.5 px-3 rounded-xl bg-fuchsia-500 hover:bg-fuchsia-400 text-white font-bold text-xs flex items-center justify-center gap-1.5 shadow-sm transition cursor-pointer"
+                        >
+                          <UtensilsCrossed className="w-4 h-4" />
+                          Agregar Menú
+                        </button>
+                      )}
+                    </div>
                   )}
                 </article>
               );
@@ -887,7 +882,6 @@ export function TutorPortal({
         ) : (
           /* VISTA ORGANIZADOR POR MESAS */
           <div className="space-y-6">
-            {/* 1) Mesas ya asignadas */}
             {assignedTables.length > 0 && (
               <section className="space-y-3">
                 <h2 className="text-sm font-bold uppercase tracking-wider text-slate-600 px-1">
@@ -964,7 +958,7 @@ export function TutorPortal({
                                     </span>
                                     {!entry.isIndividual && (
                                       <span className="text-xs text-slate-400">
-                                        ({entry.adultos}A · {entry.ninos}N)
+                                        ({entry.adultos}A · {entry.juveniles}J · {entry.ninos}N)
                                       </span>
                                     )}
                                     {entry.menu && (
@@ -1012,7 +1006,6 @@ export function TutorPortal({
               </section>
             )}
 
-            {/* 2) Pendientes de asignar mesa */}
             {unassignedEntries.length > 0 && (
               <section className="bg-white rounded-2xl border-2 border-amber-400 p-5 shadow-sm space-y-4">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b-2 border-amber-200">
@@ -1059,7 +1052,8 @@ export function TutorPortal({
                                   {entry.personas}{" "}
                                   {entry.personas === 1 ? "persona" : "personas"}
                                 </span>
-                                {!entry.isIndividual && ` (${entry.adultos}A · ${entry.ninos}N)`}
+                                {!entry.isIndividual &&
+                                  ` (${entry.adultos}A · ${entry.juveniles}J · ${entry.ninos}N)`}
                                 {entry.menu && ` · Menú ${entry.menu}`}
                               </p>
                             </div>
@@ -1108,7 +1102,6 @@ export function TutorPortal({
         )}
       </main>
 
-      {/* Modal de creación / edición */}
       <GuestModal
         isOpen={modalOpen}
         guest={editingGuest}
@@ -1117,7 +1110,6 @@ export function TutorPortal({
         onSave={saveGuest}
       />
 
-      {/* Modal de confirmación para eliminar invitado */}
       {guestToDelete && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs p-4">
           <div className="w-full max-w-md bg-white rounded-2xl border-2 border-slate-400 shadow-2xl overflow-hidden">
