@@ -149,10 +149,12 @@ export function getGuestMesaInfo(guest) {
       normalizeMesaValue(m.mesa || groupMesa)
     );
     const assigned = effective.filter(Boolean);
-    const uniqueTitles = [...new Set(assigned.map((k) => formatMesaTitle(k)))];
+    const uniqueKeys = [...new Set(assigned)];
+    const uniqueTitles = uniqueKeys.map((k) => formatMesaTitle(k));
     return {
       hasAnyMesa: assigned.length > 0,
       allHaveMesa: assigned.length === guest.integrantes.length,
+      uniqueKeys,
       uniqueTitles,
       isSplit: uniqueTitles.length > 1,
     };
@@ -161,6 +163,7 @@ export function getGuestMesaInfo(guest) {
   return {
     hasAnyMesa: Boolean(groupMesa),
     allHaveMesa: Boolean(groupMesa),
+    uniqueKeys: groupMesa ? [groupMesa] : [],
     uniqueTitles: groupMesa ? [formatMesaTitle(groupMesa)] : [],
     isSplit: false,
   };
@@ -217,13 +220,13 @@ export function getGuestMenuInfo(guest) {
   };
 }
 
-export function useGuests(activeEvent, eventUser) {
+export function useGuests(activeEvent, eventUser, allowPublicAccess = false) {
   const [guests, setGuests] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
 
   useEffect(() => {
-    if (!activeEvent || !eventUser) {
+    if (!activeEvent || (!eventUser && !allowPublicAccess)) {
       setGuests([]);
       setLoading(false);
       return;
@@ -360,7 +363,7 @@ export function useGuests(activeEvent, eventUser) {
     );
 
     return () => unsubscribe();
-  }, [activeEvent, eventUser]);
+  }, [activeEvent, eventUser, allowPublicAccess]);
 
   const stats = useMemo(() => {
     const confirmados = guests.filter((g) => g.asistencia === "si");
@@ -416,6 +419,38 @@ export function useGuests(activeEvent, eventUser) {
       menuCounts,
     };
   }, [guests]);
+
+  const toggleGroupCheckIn = async (guest) => {
+    const { db } = getEventFirebase(activeEvent);
+    const now = new Date().toLocaleTimeString("es-AR", {
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+
+    const hasIntegrantes =
+      Array.isArray(guest.integrantes) && guest.integrantes.length > 0;
+    const allCurrentlyIn = hasIntegrantes
+      ? guest.integrantes.every((m) => m.checkIn)
+      : Boolean(guest.checkIn);
+
+    const nextState = !allCurrentlyIn;
+    const nextHora = nextState ? now : null;
+
+    const payload = {
+      checkIn: nextState,
+      checkInHora: nextHora,
+    };
+
+    if (hasIntegrantes) {
+      payload.integrantes = guest.integrantes.map((m) => ({
+        ...m,
+        checkIn: nextState,
+        checkInHora: nextState ? m.checkInHora || now : null,
+      }));
+    }
+
+    await updateDoc(doc(db, activeEvent.coleccion, guest.id), payload);
+  };
 
   const toggleMemberCheckIn = async (guest, memberIndex) => {
     const { db } = getEventFirebase(activeEvent);
@@ -545,6 +580,7 @@ export function useGuests(activeEvent, eventUser) {
     stats,
     loading,
     error,
+    toggleGroupCheckIn,
     toggleMemberCheckIn,
     updateMesa,
     updateMemberMesa,

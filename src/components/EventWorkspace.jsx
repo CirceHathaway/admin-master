@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { onAuthStateChanged, signInWithEmailAndPassword, signOut } from "firebase/auth";
 import { getEventFirebase } from "../firebase/eventManager";
+import { buildCheckInShareUrl } from "../utils/checkInShare";
 import { useGuests } from "../hooks/useGuests";
 import { StatsCards } from "./StatsCards";
 import { GuestTable } from "./GuestTable";
@@ -56,6 +57,7 @@ export function EventWorkspace({ activeEvent, onEditEvent, onOpenTutorView }) {
     stats,
     loading: guestsLoading,
     error: guestsError,
+    toggleGroupCheckIn,
     toggleMemberCheckIn,
     updateMesa,
     updateMemberMesa,
@@ -171,8 +173,12 @@ export function EventWorkspace({ activeEvent, onEditEvent, onOpenTutorView }) {
           accentColor={activeEvent.colorAcento || "#6366f1"}
           guests={guests}
           stats={stats}
+          onToggleGroupCheckIn={toggleGroupCheckIn}
           onToggleMemberCheckIn={toggleMemberCheckIn}
           onBack={() => setShowCheckIn(false)}
+          onCopyShareLink={() =>
+            navigator.clipboard.writeText(buildCheckInShareUrl(activeEvent))
+          }
         />
       </div>
     );
